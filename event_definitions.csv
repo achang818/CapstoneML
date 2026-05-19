@@ -10,9 +10,12 @@ application_web_view,1,19,,Apply for Credit
 account_activitation,1,29,3,Credit Account
 account_fraud_review,1,37,,Credit Account
 campaign_click,1,2,,Discover
+campaignemail_clicked,1,38,,Discover
 customer_requested_catalog_digital,1,9,,Discover
+customer_requested_catalog_(digital),1,39,,Discover
 fingerhut_university,1,10,,Discover
 pre_application_3rd_party_affiliates,1,22,,Discover
+pre-application_(3rd_party_affiliates),1,40,,Discover
 site_registration,1,23,,Discover
 account_downpaymentcleared,1,27,5,Downpayment
 account_downpaymentreceived,1,26,,Downpayment
@@ -25,5 +28,8 @@ place_order_phone,1,18,2,First Purchase
 place_order_web,1,7,2,First Purchase
 view_cart,1,5,,First Purchase
 order_shipped,1,28,6,Order Shipped
+promotion_created,1,41,,Prospecting
 catalog_email_experian,1,20,,Prospecting
+catalog_(email)_(experian),1,42,,Prospecting
 catalog_mail,1,21,,Prospecting
+catalog_(mail),1,43,,Prospecting
