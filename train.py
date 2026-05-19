@@ -275,6 +275,31 @@ def main() -> None:
     LOGGER.info("[5/6] Starting training loop...")
     interrupted = fit(model, train_loader, val_loader, config, optimizer_cfg=optimizer_cfg)
 
+    # Save model checkpoint (weights + minimal reconstruction metadata).
+    checkpoint_path = Path(output_cfg.get("lstm_model_path", "artifacts/lstm_model.pt"))
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "vocab": prepared.vocab,
+            "model_kwargs": {
+                "vocab_size": len(prepared.vocab),
+                "embedding_dim": int(model_cfg["embedding_dim"]),
+                "time_feature_dim": int(inferred_time_feature_dim or model_cfg.get("time_feature_dim", 7)),
+                "time_embedding_dim": int(model_cfg["time_embedding_dim"]),
+                "hidden_size": int(model_cfg["hidden_size"]),
+                "summary_feature_dim": int(model_cfg.get("summary_feature_dim", 5)),
+                "summary_hidden_dim": int(model_cfg.get("summary_hidden_dim", 32)),
+                "lstm_layers": int(model_cfg["lstm_layers"]),
+                "bidirectional": bool(model_cfg["bidirectional"]),
+                "num_classes": int(model_cfg["num_classes"]),
+                "dropout": float(model_cfg["dropout"]),
+            },
+        },
+        checkpoint_path,
+    )
+    LOGGER.info("Saved LSTM model checkpoint to %s", checkpoint_path)
+
     ongoing_output_path = Path(output_cfg.get("ongoing_predictions_path", "outputs/ongoing_predictions.csv"))
     decision_threshold = float(output_cfg.get("decision_threshold", 0.5))
     if interrupted:

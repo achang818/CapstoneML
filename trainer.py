@@ -161,7 +161,7 @@ def fit(
     except KeyboardInterrupt:
         # Graceful shutdown: continue to export predictions using the current model state.
         interrupted = True
-        LOGGER.warning("Training interrupted by user. Saving current model state and continuing to prediction export.")
+        LOGGER.warning("Training interrupted by user. Returning control to caller for checkpointing and prediction export.")
 
     return interrupted
 

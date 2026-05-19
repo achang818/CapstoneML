@@ -41,6 +41,7 @@ outputs:
   log_file_path: logs/train.log
   ongoing_predictions_path: outputs/ongoing_predictions.csv
   decision_threshold: 0.5
+  lstm_model_path: artifacts/lstm_model.pt
   rf_model_path: artifacts/rf_model.joblib
   rf_training_data_path: artifacts/rf_training_data.npz
   rf_pdp_plot_path: artifacts/rf_top_feature_pdp.png
