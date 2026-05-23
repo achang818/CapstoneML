@@ -16,6 +16,7 @@ import logging
 import os
 import pickle
 from pathlib import Path
+import re
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
 from joblib import Parallel, delayed
@@ -146,6 +147,28 @@ def load_event_definitions(path: str) -> pd.DataFrame:
     return pd.read_csv(path)
 
 
+_PARENS_RE = re.compile(r"[()]")
+_MULTI_UNDERSCORE_RE = re.compile(r"_+")
+
+
+def canonicalize_event_name(name: str) -> str:
+    """Canonicalize event names.
+
+    Currently this only normalizes parenthesized variants found in the provided
+    event definitions (e.g. `catalog_(mail)` == `catalog_mail`).
+
+    Rules:
+    - remove '(' and ')'
+    - collapse multiple underscores to a single underscore
+    - strip leading/trailing underscores and whitespace
+    """
+    s = str(name).strip()
+    s = _PARENS_RE.sub("", s)
+    s = _MULTI_UNDERSCORE_RE.sub("_", s)
+    s = s.strip("_")
+    return s
+
+
 def build_vocab(events: Iterable[str]) -> Dict[str, int]:
     """Build vocabulary mapping from unique event names.
     
@@ -158,10 +181,31 @@ def build_vocab(events: Iterable[str]) -> Dict[str, int]:
     Returns:
         Dictionary mapping event names to integer IDs.
     """
-    unique_events = sorted(set(events))
-    vocab = {PAD_TOKEN: 0, UNK_TOKEN: 1}
-    for idx, event_name in enumerate(unique_events, start=2):
-        vocab[event_name] = idx
+    canonical_to_variants: Dict[str, set[str]] = {}
+    for raw in events:
+        raw_str = str(raw).strip()
+        if raw_str == "":
+            continue
+        canonical = canonicalize_event_name(raw_str)
+        if canonical == "":
+            continue
+        canonical_to_variants.setdefault(canonical, set()).add(raw_str)
+
+    unique_canonical = sorted(canonical_to_variants.keys())
+    vocab: Dict[str, int] = {PAD_TOKEN: 0, UNK_TOKEN: 1}
+
+    for idx, canonical in enumerate(unique_canonical, start=2):
+        event_id = int(idx)
+
+        # Register all variants as aliases for the same ID.
+        # Insert canonical LAST so naive id->name inversions prefer the canonical form.
+        variants = canonical_to_variants.get(canonical, set())
+        for variant in sorted(v for v in variants if v != canonical):
+            if variant in (PAD_TOKEN, UNK_TOKEN):
+                continue
+            vocab[variant] = event_id
+        vocab[canonical] = event_id
+
     return vocab
 
 
@@ -253,6 +297,10 @@ def normalize_event_log_columns(events_df: pd.DataFrame) -> pd.DataFrame:
     normalized["user_id"] = normalized["user_id"].astype(str).str.strip()
     normalized["event_name"] = normalized["event_name"].astype(str).str.strip()
     normalized["event_time"] = normalized["event_time"].astype(str).str.strip()
+
+    # Canonicalize event names so parenthesized variants match definitions.
+    normalized["event_name"] = normalized["event_name"].str.replace(r"[()]", "", regex=True)
+    normalized["event_name"] = normalized["event_name"].str.replace(r"_+", "_", regex=True).str.strip("_")
 
     # Remove empty and invalid rows
     normalized = normalized[

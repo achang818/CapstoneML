@@ -2,3 +2,8 @@ data/dat_train1.csv
 /artifacts
 data/cache/prepared_data.pkl
 /__pycache__
+data/small_sample.csv
+data/open_journeys2.csv
+/logs
+/outputs
+make_fake_random_thing_graphs.py

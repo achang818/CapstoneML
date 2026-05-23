@@ -29,6 +29,7 @@ Training behavior:
 - `trainer.py`: training loop and evaluation metrics
 - `train.py`: LSTM training entrypoint that orchestrates the full pipeline
 - `train_rf.py`: Random Forest training entrypoint with cross-validation
+- `markov3_predict.py`: naive 3rd-order Markov baseline that predicts the next event for ongoing journeys
 - `configs/train_config.yaml`: all model, training, split, and preprocessing hyperparameters
 - `preprocess.py`: legacy preprocessing script
 - `train_lstm.py`: legacy single-file training script
@@ -56,7 +57,17 @@ pip install -r requirements.txt
 python train.py --config configs/train_config.yaml
 ```
 
-3. If the configured event log file is missing, the script auto-generates synthetic data so you can test the full pipeline.
+3. Predict the next event for ongoing journeys (Markov baseline):
+
+```bash
+python markov3_predict.py --config configs/train_config.yaml
+```
+
+This writes:
+- `outputs/ongoing_predictions_markov3.csv` (shape: `id,order_shipped`) where `order_shipped` is the Markov model's **absorption probability**: probability of eventually reaching `order_shipped` before reaching the terminal `inactive` state.
+- `outputs/markov3_transitions.csv` containing trigram-context transition probabilities (add-one smoothed). Journeys that are inactive (≥ 60 days since last action, measured vs each dataset's own max timestamp) are terminated by appending an `inactive` event.
+
+4. If the configured event log file is missing, the script auto-generates synthetic data so you can test the full pipeline.
 
 ## YAML Hyperparameters
 
