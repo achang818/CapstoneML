@@ -7,3 +7,4 @@ data/open_journeys2.csv
 /logs
 /outputs
 make_fake_random_thing_graphs.py
+/data

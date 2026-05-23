@@ -25,7 +25,7 @@ Example:
     python markov3_predict.py --config configs/train_config.yaml
 
     python markov3_predict.py \
-        --event-logs data/dat_train1.csv,data/open_journeys2.csv \
+        --event-logs data/dat_train1.csv,data/dat_train2.csv \
         --output outputs/ongoing_markov3_next_event.csv
 
 Output CSV columns:
@@ -407,7 +407,7 @@ def _choose_usecols_from_header(columns: Sequence[str]) -> List[str]:
 def _read_event_log_minimal(path: Path) -> pd.DataFrame:
     """Read an event log CSV, attempting to load only relevant columns.
 
-    This is important for large files like open_journeys2.csv.
+    This is important for large event logs.
     """
     try:
         header = pd.read_csv(path, nrows=0)
@@ -695,7 +695,8 @@ def parse_args() -> argparse.Namespace:
         default="",
         help=(
             "Comma-separated list of event log CSVs to learn from. "
-            "If omitted, uses config.data.event_log_path and auto-adds data/open_journeys2.csv if present."
+            "If omitted, uses config.data.event_log_path and auto-adds data/dat_train2.csv (or data/dat_train1.csv) "
+            "when present."
         ),
     )
     parser.add_argument(
@@ -758,10 +759,23 @@ def main() -> None:
         event_log_paths = [Path(p.strip()) for p in args.event_logs.split(",") if p.strip()]
     else:
         base = Path(str(data_cfg.get("event_log_path", "data/dat_train1.csv")))
-        event_log_paths = [base]
-        extra = Path("data/open_journeys2.csv")
-        if extra.exists() and extra.resolve() != base.resolve():
-            event_log_paths.append(extra)
+
+        # If base points at dat_train1/dat_train2 and the other exists, concatenate
+        # them in chronological order (train1 -> train2) so ongoing journeys in 1
+        # can finish in 2.
+        dt1 = Path("data/dat_train1.csv")
+        dt2 = Path("data/dat_train2.csv")
+        base_name = base.name.lower()
+        if base_name in {"dat_train1.csv", "dat_train2.csv"} and dt1.exists() and dt2.exists():
+            event_log_paths = [dt1, dt2]
+        else:
+            event_log_paths = [base]
+
+    missing = [p for p in event_log_paths if not p.exists()]
+    if missing:
+        raise FileNotFoundError(
+            "Missing event log file(s): " + ", ".join(str(p) for p in missing)
+        )
 
     event_definitions_path = Path(str(data_cfg.get("event_definitions_path", "event_definitions.csv")))
     success_event = str(data_cfg.get("success_event", SUCCESS_EVENT))
@@ -782,7 +796,7 @@ def main() -> None:
     # Candidate next events: all vocab IDs except PAD.
     candidate_event_ids = sorted({int(v) for v in vocab.values() if int(v) != pad_id})
 
-    LOGGER.info("Building 3rd-order Markov counts (streaming, add-one smoothing later)...")
+    LOGGER.info("Building Markov counts (streaming; interpolated backoff smoothing at inference)...")
     (
         trigram_counts,
         trigram_totals,
