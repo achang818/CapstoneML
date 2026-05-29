@@ -16,10 +16,10 @@ Where weights are data-dependent and P0 is a (smoothed) global unigram next-even
 distribution.
 
 It then identifies *ongoing* journeys using the same logic as the rest of the
-project (see preprocessing.build_journey_records) and predicts an absorption
+project (see preprocessing.build_journey_records) and predicts a finite-horizon
 probability for each ongoing journey:
 
-    P(hit success before inactive)
+    P(hit success within the next k events)
 
 Example:
     python markov3_predict.py --config configs/train_config.yaml
@@ -62,14 +62,18 @@ LOGGER = logging.getLogger(__name__)
 Context3 = Tuple[int, int, int]
 Context2 = Tuple[int, int]
 
+
+TimestampPolicy = str  # {'warn','skip','error'}
+DedupePolicy = str  # {'none','same_timestamp','consecutive'}
+
 INACTIVE_EVENT = "inactive"
 
 
 # Interpolation strengths. Larger values put more weight on lower-order models
 # unless the higher-order context has substantial counts.
 BACKOFF_K3 = 20.0
-BACKOFF_K2 = 20.0
-BACKOFF_K1 = 20.0
+BACKOFF_K2 = 50.0
+BACKOFF_K1 = 50.0
 
 
 def _smoothed_prob(count: int, total: int, vocab_size: int) -> float:
@@ -136,7 +140,7 @@ def _shift_context(ctx: Context3, next_event_id: int) -> Context3:
     return int(ctx[1]), int(ctx[2]), int(next_event_id)
 
 
-def _compute_absorption_probabilities(
+def _compute_success_within_k(
     *,
     contexts: Sequence[Context3],
     candidate_next_event_ids: Sequence[int],
@@ -149,21 +153,25 @@ def _compute_absorption_probabilities(
     unigram_next: Counter[int],
     success_event_id: int,
     inactive_event_id: int,
-    tol: float = 1e-10,
-    max_iters: int = 500,
+    horizon_k: int,
 ) -> Dict[Context3, float]:
-    """Solve for P(eventually hit success before inactive) for each context.
+    """Compute P(hit success within next k events) for each context.
 
-    This uses fixed-point iteration over:
-        p(ctx) = sum_e P(e|ctx) * p(shift(ctx,e))
+    Let p_t(ctx) = P(hit success within <=t steps starting from ctx). Then:
 
-    with absorbing boundary conditions:
-        if last(ctx) == success: p(ctx)=1
-        if last(ctx) == inactive: p(ctx)=0
+        p_0(ctx) = 1 if last(ctx)==success else 0
+        p_t(ctx) = sum_e P(e|ctx) * p_{t-1}(shift(ctx,e))
+
+    with absorbing boundary conditions applied each step:
+        if last(ctx)==success: p_t(ctx)=1
+        if last(ctx)==inactive: p_t(ctx)=0
 
     Transition probabilities use an interpolated backoff smoother (3/2/1-gram
     MLE + smoothed global unigram).
     """
+    k = int(horizon_k)
+    if k < 0:
+        raise ValueError("horizon_k must be >= 0")
     candidate_next = np.asarray([int(e) for e in candidate_next_event_ids], dtype=np.int32)
     vocab_size = int(candidate_next.shape[0])
     if vocab_size <= 0:
@@ -308,7 +316,7 @@ def _compute_absorption_probabilities(
     w1 = (1.0 - l3) * (1.0 - l2) * l1
     w0 = (1.0 - l3) * (1.0 - l2) * (1.0 - l1)
 
-    for _ in range(int(max_iters)):
+    for _ in range(int(k)):
         p_next = p[next_idx]
 
         # exp0: expectation under global unigram P0
@@ -347,10 +355,7 @@ def _compute_absorption_probabilities(
         new_p[success_mask] = 1.0
         new_p[inactive_mask] = 0.0
 
-        delta = float(np.max(np.abs(new_p - p)))
         p = new_p
-        if delta <= float(tol):
-            break
 
     return {ctx: float(p[i]) for i, ctx in enumerate(ctx_list)}
 
@@ -460,6 +465,8 @@ def _build_markov_counts_from_event_logs(
     success_event: str,
     inactivity_days_for_unsuccessful: int,
     chunksize: int,
+    timestamp_policy: TimestampPolicy = "warn",
+    dedupe_policy: DedupePolicy = "same_timestamp",
 ) -> Tuple[
     Dict[Context3, Counter[int]],
     Counter[Context3],
@@ -503,6 +510,8 @@ def _build_markov_counts_from_event_logs(
 
     last3_by_id: Dict[str, List[int]] = {}
     last_time_by_id: Dict[str, pd.Timestamp] = {}
+    last_event_name_by_id: Dict[str, str] = {}
+    last_event_time_by_id: Dict[str, pd.Timestamp] = {}
     terminated_success: set[str] = set()
 
     global_latest: pd.Timestamp | None = None
@@ -523,10 +532,29 @@ def _build_markov_counts_from_event_logs(
             prev_time = last_time_by_id.get(user_id)
             if prev_time is not None and event_time < prev_time:
                 time_order_violations += 1
+                if str(timestamp_policy) == "error":
+                    raise ValueError(
+                        f"Within-id timestamp order violation for id={user_id}: {event_time} < {prev_time}"
+                    )
+                if str(timestamp_policy) == "skip":
+                    continue
 
             # Canonicalize + map to ID.
             canonical = canonicalize_event_name(event_name)
             event_id = int(vocab.get(canonical, unk_id))
+
+            # Optional duplicate removal.
+            if str(dedupe_policy) != "none":
+                prev_name = last_event_name_by_id.get(user_id)
+                prev_evt_time = last_event_time_by_id.get(user_id)
+
+                if str(dedupe_policy) == "same_timestamp":
+                    if prev_name is not None and prev_evt_time is not None:
+                        if canonical == prev_name and event_time == prev_evt_time:
+                            continue
+                elif str(dedupe_policy) == "consecutive":
+                    if prev_name is not None and canonical == prev_name:
+                        continue
 
             last3 = last3_by_id.get(user_id)
             if last3 is None:
@@ -551,7 +579,21 @@ def _build_markov_counts_from_event_logs(
                 last3 = last3[-3:]
 
             last3_by_id[user_id] = last3
-            last_time_by_id[user_id] = event_time
+            # Track last seen time for inactivity. Never let it move backwards
+            # unless we are in "warn" mode (historical behavior).
+            if prev_time is None:
+                last_time_by_id[user_id] = event_time
+            else:
+                if event_time >= prev_time:
+                    last_time_by_id[user_id] = event_time
+                else:
+                    if str(timestamp_policy) == "warn":
+                        last_time_by_id[user_id] = event_time
+                    else:
+                        last_time_by_id[user_id] = prev_time
+
+            last_event_name_by_id[user_id] = canonical
+            last_event_time_by_id[user_id] = event_time
 
             if event_id == success_id:
                 terminated_success.add(user_id)
@@ -732,17 +774,70 @@ def parse_args() -> argparse.Namespace:
         default=250_000,
         help="CSV chunk size for streaming large datasets.",
     )
+
+    parser.add_argument(
+        "--timestamp-policy",
+        type=str,
+        default="warn",
+        choices=["warn", "skip", "error"],
+        help=(
+            "What to do if an id's event_timestamp goes backwards vs a previously seen row for that id. "
+            "'warn' counts+logs only (default). 'skip' ignores the out-of-order row. 'error' raises immediately."
+        ),
+    )
+    parser.add_argument(
+        "--dedupe-policy",
+        type=str,
+        default="same_timestamp",
+        choices=["none", "same_timestamp", "consecutive"],
+        help=(
+            "Optional duplicate-event removal while streaming. "
+            "'same_timestamp' drops repeated (id,event_time,event_name) duplicates. "
+            "'consecutive' drops repeated consecutive event_name for an id (regardless of timestamp)."
+        ),
+    )
+    parser.add_argument(
+        "--horizon-k",
+        type=int,
+        default=12,
+        help="Compute P(success within next k events).",
+    )
     parser.add_argument(
         "--absorption-max-iters",
         type=int,
         default=200,
-        help="Max iterations for absorption probability fixed-point solve.",
+        help="(Deprecated) Previously used for absorption. Ignored; use --horizon-k.",
     )
     parser.add_argument(
         "--absorption-tol",
         type=float,
         default=1e-8,
-        help="Convergence tolerance for absorption probability fixed-point solve.",
+        help="(Deprecated) Previously used for absorption. Ignored; use --horizon-k.",
+    )
+
+    parser.add_argument(
+        "--backoff-k3",
+        type=float,
+        default=BACKOFF_K3,
+        help=(
+            "Interpolation strength for trigram model weight. Larger => trust trigram less unless it has many counts."
+        ),
+    )
+    parser.add_argument(
+        "--backoff-k2",
+        type=float,
+        default=BACKOFF_K2,
+        help=(
+            "Interpolation strength for bigram model weight. Larger => trust bigram less unless it has many counts."
+        ),
+    )
+    parser.add_argument(
+        "--backoff-k1",
+        type=float,
+        default=BACKOFF_K1,
+        help=(
+            "Interpolation strength for unigram-conditional model weight. Larger => trust it less unless it has many counts."
+        ),
     )
     return parser.parse_args()
 
@@ -751,6 +846,20 @@ def main() -> None:
     args = parse_args()
     cfg = _load_yaml_config(Path(args.config))
     setup_logging(str(args.log_file))
+
+    # Tune backoff aggressiveness from CLI.
+    global BACKOFF_K3, BACKOFF_K2, BACKOFF_K1
+    BACKOFF_K3 = float(args.backoff_k3)
+    BACKOFF_K2 = float(args.backoff_k2)
+    BACKOFF_K1 = float(args.backoff_k1)
+    if BACKOFF_K3 <= 0.0 or BACKOFF_K2 <= 0.0 or BACKOFF_K1 <= 0.0:
+        raise ValueError("Backoff K values must be > 0")
+    LOGGER.info(
+        "Backoff interpolation strengths: K3=%.3f K2=%.3f K1=%.3f",
+        float(BACKOFF_K3),
+        float(BACKOFF_K2),
+        float(BACKOFF_K1),
+    )
 
     data_cfg = cfg.get("data", {}) if isinstance(cfg.get("data", {}), dict) else {}
 
@@ -796,7 +905,12 @@ def main() -> None:
     # Candidate next events: all vocab IDs except PAD.
     candidate_event_ids = sorted({int(v) for v in vocab.values() if int(v) != pad_id})
 
-    LOGGER.info("Building Markov counts (streaming; interpolated backoff smoothing at inference)...")
+    LOGGER.info(
+        "Building Markov counts (streaming; interpolated backoff smoothing at inference)... "
+        "timestamp_policy=%s dedupe_policy=%s",
+        str(args.timestamp_policy),
+        str(args.dedupe_policy),
+    )
     (
         trigram_counts,
         trigram_totals,
@@ -813,6 +927,8 @@ def main() -> None:
         success_event=success_event,
         inactivity_days_for_unsuccessful=inactivity_days_for_unsuccessful,
         chunksize=int(args.chunksize),
+        timestamp_policy=str(args.timestamp_policy),
+        dedupe_policy=str(args.dedupe_policy),
     )
     LOGGER.info(
         "Streaming complete: %d contexts with outgoing transitions; %d ongoing journeys; global_latest=%s",
@@ -927,18 +1043,19 @@ def main() -> None:
 
     ship_id = vocab.get("order_shipped")
     if ship_id is None:
-        raise ValueError("'order_shipped' must exist in vocab to compute absorption probability")
+        raise ValueError("'order_shipped' must exist in vocab to compute success-within-k probability")
     ship_id_int = int(ship_id)
     inactive_id_int = int(vocab[INACTIVE_EVENT])
 
-    # Compute absorption probabilities for contexts.
+    # Compute success-within-k probabilities for contexts.
     context_ids = sorted({int(v) for v in vocab.values()})
     all_contexts: List[Context3] = [(int(a), int(b), int(c)) for a, b, c in product(context_ids, repeat=3)]
     LOGGER.info(
-        "Computing absorption probabilities over %d contexts (success vs inactive)...",
+        "Computing success-within-k probabilities over %d contexts (k=%d; terminal inactive supported)...",
         len(all_contexts),
+        int(args.horizon_k),
     )
-    absorption_p = _compute_absorption_probabilities(
+    within_k_p = _compute_success_within_k(
         contexts=all_contexts,
         candidate_next_event_ids=candidate_event_ids,
         trigram_counts=trigram_counts,
@@ -950,13 +1067,12 @@ def main() -> None:
         unigram_next=unigram_next,
         success_event_id=ship_id_int,
         inactive_event_id=inactive_id_int,
-        max_iters=int(args.absorption_max_iters),
-        tol=float(args.absorption_tol),
+        horizon_k=int(args.horizon_k),
     )
 
     ongoing_rows: List[Dict[str, Any]] = []
     for user_id, ctx in ongoing_contexts.items():
-        ship_prob = float(absorption_p.get(ctx, 0.0))
+        ship_prob = float(within_k_p.get(ctx, 0.0))
         ongoing_rows.append({"id": str(user_id), "order_shipped": ship_prob})
 
     ongoing_output = Path(args.output)
